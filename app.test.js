@@ -1,5 +1,6 @@
 const request = require('supertest');
 const { createApp } = require('./app');
+const { validateUrl } = require('./lib/validate-url');
 
 // ── Helpers ──
 
@@ -73,6 +74,38 @@ describe('POST /api/proxy', () => {
 
     expect(res.status).toBe(500);
     expect(res.body.error).toContain('Only http and https');
+  });
+
+  it('rejects IPv4-mapped IPv6 loopback URLs', async () => {
+    const app = createApp({ openrouterApiKey: 'test-key' });
+    const res = await request(app)
+      .post('/api/proxy')
+      .send({ url: 'http://[::ffff:127.0.0.1]/' });
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toContain('private network');
+  });
+
+  it('does not follow PDF redirects to private addresses', async () => {
+    const fetchFn = mockFetch((url) => {
+      if (url === 'http://8.8.8.8/doc.pdf') {
+        return Promise.resolve(makeFetchResponse({
+          status: 302,
+          statusText: 'Found',
+          headers: { location: 'http://127.0.0.1/secret.pdf' },
+        }));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+
+    const app = createApp({ openrouterApiKey: 'test-key', fetchFn });
+    const res = await request(app)
+      .post('/api/proxy')
+      .send({ url: 'http://8.8.8.8/doc.pdf' });
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toContain('private network');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
   it('renders HTML and rewrites relative URLs', async () => {
@@ -544,6 +577,35 @@ describe('POST /api/chat', () => {
     expect(call[1].headers['Authorization']).toBe('Bearer sk-test-123');
     expect(call[1].headers['HTTP-Referer']).toBe('https://explaintome.website');
     expect(call[1].headers['X-Title']).toBe('ExplainToMe');
+  });
+});
+
+describe('validateUrl SSRF checks', () => {
+  it('blocks IPv4 loopback and private addresses', async () => {
+    await expect(validateUrl('http://127.0.0.1/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://10.0.0.1/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://192.168.1.1/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://169.254.169.254/')).rejects.toThrow(/private network/);
+  });
+
+  it('blocks IPv4-mapped IPv6 addresses for loopback, RFC1918, and link-local', async () => {
+    await expect(validateUrl('http://[::ffff:127.0.0.1]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[::ffff:7f00:1]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[::ffff:10.0.0.1]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[::ffff:192.168.0.1]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[::ffff:169.254.169.254]/')).rejects.toThrow(/private network/);
+  });
+
+  it('blocks other IPv6 forms that embed private IPv4 addresses', async () => {
+    await expect(validateUrl('http://[::127.0.0.1]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[64:ff9b::7f00:1]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[2002:7f00:1::]/')).rejects.toThrow(/private network/);
+    await expect(validateUrl('http://[::1]/')).rejects.toThrow(/private network/);
+  });
+
+  it('allows public IPv4 and IPv6 literals', async () => {
+    await expect(validateUrl('http://8.8.8.8/')).resolves.toBeTruthy();
+    await expect(validateUrl('http://[2001:4860:4860::8888]/')).resolves.toBeTruthy();
   });
 });
 
