@@ -1,6 +1,7 @@
 const request = require('supertest');
 const { createApp } = require('./app');
 const { validateUrl } = require('./lib/validate-url');
+const { fetchWithValidatedRedirects } = require('./lib/proxy-fetch');
 
 // ── Helpers ──
 
@@ -606,6 +607,46 @@ describe('validateUrl SSRF checks', () => {
   it('allows public IPv4 and IPv6 literals', async () => {
     await expect(validateUrl('http://8.8.8.8/')).resolves.toBeTruthy();
     await expect(validateUrl('http://[2001:4860:4860::8888]/')).resolves.toBeTruthy();
+  });
+});
+
+describe('redirect chain SSRF checks', () => {
+  it('rejects a public URL that redirects to a private address', async () => {
+    const fetchFn = mockFetch((url) => {
+      if (url === 'http://8.8.8.8/go') {
+        return Promise.resolve(makeFetchResponse({
+          status: 302,
+          statusText: 'Found',
+          headers: { location: 'http://127.0.0.1/secret' },
+        }));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+
+    await expect(fetchWithValidatedRedirects(fetchFn, 'http://8.8.8.8/go')).rejects.toThrow(/private network/);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows a public redirect hop', async () => {
+    const fetchFn = mockFetch((url) => {
+      if (url === 'http://8.8.8.8/go') {
+        return Promise.resolve(makeFetchResponse({
+          status: 302,
+          statusText: 'Found',
+          headers: { location: 'http://8.8.4.4/done' },
+        }));
+      }
+      if (url === 'http://8.8.4.4/done') {
+        return Promise.resolve(makeFetchResponse({
+          headers: { 'content-type': 'text/html' },
+          body: '<html>ok</html>',
+        }));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+
+    const { url } = await fetchWithValidatedRedirects(fetchFn, 'http://8.8.8.8/go');
+    expect(url).toBe('http://8.8.4.4/done');
   });
 });
 
