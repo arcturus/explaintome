@@ -671,3 +671,10 @@ function resetPanel() {
   panelInputArea.classList.add('hidden');
   panel.classList.remove('mobile-open');
 }
+
+// ── Auto-load from ?url= query parameter ──
+const initialUrl = new URLSearchParams(location.search).get('url');
+if (initialUrl && initialUrl.trim()) {
+  urlInput.value = initialUrl.trim();
+  loadUrl();
+}
