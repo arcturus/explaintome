@@ -40,6 +40,8 @@ npm start
 
 Open http://localhost:6565
 
+To open a page directly, pass it in the `url` query parameter, e.g. `http://localhost:6565/?url=https://example.com`. The URL is filled in and loaded automatically (`https://` is added if missing). The usual URL validation still applies.
+
 ## Test
 
 ```bash
