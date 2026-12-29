@@ -443,7 +443,7 @@ async function processStream(res, msgEl) {
           const parsed = JSON.parse(data);
           if (parsed.text) {
             fullText += parsed.text;
-            msgEl.innerHTML = marked.parse(fullText) + '<span class="typing-cursor"></span>';
+            msgEl.innerHTML = renderMarkdown(fullText) + '<span class="typing-cursor"></span>';
             msgEl.dataset.rawText = fullText;
             scrollChatToBottom();
           }
@@ -455,8 +455,151 @@ async function processStream(res, msgEl) {
   }
 
   // Final render without cursor
-  msgEl.innerHTML = marked.parse(fullText);
+  msgEl.innerHTML = renderMarkdown(fullText);
   msgEl.dataset.rawText = fullText;
+}
+
+// ── Markdown + LaTeX rendering ──
+// Maths spans are pulled out before marked runs (so `_` and `*` inside them are
+// not turned into emphasis), replaced by placeholders, then typeset with KaTeX.
+// Fenced and inline code are copied through untouched. An unclosed delimiter
+// (e.g. while a reply is still streaming) is left as plain text.
+const MATH_PLACEHOLDER = '⁣KATEXMATH';
+
+function escapeHtml(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function extractMath(text) {
+  const spans = [];
+  let out = '';
+  let i = 0;
+  const n = text.length;
+
+  const pushMath = (tex, displayMode, raw) => {
+    out += MATH_PLACEHOLDER + spans.length + MATH_PLACEHOLDER;
+    spans.push({ tex, displayMode, raw });
+  };
+
+  while (i < n) {
+    const atLineStart = i === 0 || text[i - 1] === '\n';
+
+    // Fenced code block: copy verbatim up to the closing fence (or end of text)
+    if (atLineStart) {
+      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(text.slice(i, i + 64));
+      if (fence) {
+        const marker = fence[1];
+        const closeRe = new RegExp('\\n {0,3}' + marker[0] + '{' + marker.length + ',}[ \\t]*(?=\\n|$)', 'g');
+        const lineEnd = text.indexOf('\n', i);
+        let end = n;
+        if (lineEnd !== -1) {
+          closeRe.lastIndex = lineEnd;
+          const close = closeRe.exec(text);
+          if (close) end = close.index + close[0].length;
+        }
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+
+    const ch = text[i];
+
+    // Inline code: copy verbatim up to a matching backtick run
+    if (ch === '`') {
+      let j = i;
+      while (j < n && text[j] === '`') j++;
+      const ticks = text.slice(i, j);
+      let k = j;
+      let closeAt = -1;
+      while (k < n) {
+        const found = text.indexOf(ticks, k);
+        if (found === -1) break;
+        let runEnd = found;
+        while (runEnd < n && text[runEnd] === '`') runEnd++;
+        if (runEnd - found === ticks.length) { closeAt = found; break; }
+        k = runEnd;
+      }
+      if (closeAt === -1) {
+        out += ticks;
+        i = j;
+      } else {
+        out += text.slice(i, closeAt + ticks.length);
+        i = closeAt + ticks.length;
+      }
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = text[i + 1];
+      if (next === '[' || next === '(') {
+        const closer = next === '[' ? '\\]' : '\\)';
+        const end = text.indexOf(closer, i + 2);
+        if (end !== -1) {
+          pushMath(text.slice(i + 2, end), next === '[', text.slice(i, end + 2));
+          i = end + 2;
+          continue;
+        }
+      }
+      // Escaped character (e.g. \$): keep both characters as they are
+      out += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+
+    if (ch === '$') {
+      if (text[i + 1] === '$') {
+        const end = text.indexOf('$$', i + 2);
+        if (end !== -1 && end > i + 2) {
+          pushMath(text.slice(i + 2, end), true, text.slice(i, end + 2));
+          i = end + 2;
+          continue;
+        }
+        out += '$$';
+        i += 2;
+        continue;
+      }
+
+      // Inline $...$: content must not start or end with whitespace, must not
+      // span a blank line, and the closing $ must not be followed by a digit.
+      // This keeps prices like "$5 and $10" as plain text.
+      const m = /^\$((?:\\.|[^\\$])+?)\$(?!\d)/.exec(text.slice(i));
+      if (m && !/^\s|\s$/.test(m[1]) && !/\n\s*\n/.test(m[1])) {
+        pushMath(m[1], false, m[0]);
+        i += m[0].length;
+        continue;
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return { text: out, spans };
+}
+
+function renderMathSpan(span) {
+  if (typeof katex === 'undefined') return escapeHtml(span.raw);
+  try {
+    return katex.renderToString(span.tex, { displayMode: span.displayMode, throwOnError: false });
+  } catch (e) {
+    return escapeHtml(span.raw);
+  }
+}
+
+function renderMarkdown(text) {
+  const { text: withPlaceholders, spans } = extractMath(text);
+  const html = marked.parse(withPlaceholders);
+  if (spans.length === 0) return html;
+  const re = new RegExp(MATH_PLACEHOLDER + '(\\d+)' + MATH_PLACEHOLDER, 'g');
+  return html.replace(re, (match, idx) => {
+    const span = spans[Number(idx)];
+    return span ? renderMathSpan(span) : match;
+  });
 }
 
 // ── Chat Follow-ups ──
